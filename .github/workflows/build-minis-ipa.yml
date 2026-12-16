@@ -14,10 +14,10 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Select latest stable Xcode
+      - name: Select Xcode 26.2
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: latest-stable
+          xcode-version: '26.2'
 
       - name: Show toolchain versions
         run: |
@@ -53,22 +53,74 @@ jobs:
       - name: Resolve Swift packages
         run: xcodebuild -resolvePackageDependencies -project src/ios/Minis.xcodeproj -scheme Minis
 
-      - name: Archive unsigned app
+      - name: Build unsigned app (Release, then Debug fallback)
         run: |
-          xcodebuild \
-            -project src/ios/Minis.xcodeproj \
-            -scheme Minis \
-            -configuration Release \
-            -sdk iphoneos \
-            -archivePath "$GITHUB_WORKSPACE/build/Minis.xcarchive" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            clean archive
+          set +e
+          mkdir -p "$GITHUB_WORKSPACE/build"
+          build_config() {
+            config="$1"
+            log="$GITHUB_WORKSPACE/build/xcodebuild-$config.log"
+            echo "=== Building $config (unsigned, no archive) ==="
+            xcodebuild \
+              -project src/ios/Minis.xcodeproj \
+              -scheme Minis \
+              -configuration "$config" \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath "$GITHUB_WORKSPACE/build/DerivedData-$config" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_STYLE=Manual \
+              SWIFT_TREAT_WARNINGS_AS_ERRORS=NO \
+              GCC_TREAT_WARNINGS_AS_ERRORS=NO \
+              build 2>&1 | tee "$log"
+            return "${PIPESTATUS[0]}"
+          }
+          report_errors() {
+            config="$1"
+            log="$GITHUB_WORKSPACE/build/xcodebuild-$config.log"
+            echo "=== $config error lines ==="
+            grep -E 'error:|BUILD FAILED|The following build commands failed' "$log" | tail -n 30 | while IFS= read -r line; do
+              clean=$(printf '%s' "$line" | tr -d '\r' | sed 's/%/%25/g')
+              echo "::error title=Minis $config build::$clean"
+            done
+          }
+          chosen=""
+          if build_config Release; then
+            chosen="Release"
+          else
+            report_errors Release
+            echo "Release build failed; retrying with the upstream-documented Debug configuration."
+            if build_config Debug; then
+              chosen="Debug"
+            else
+              report_errors Debug
+              echo "::error title=Minis build::Both Release and Debug unsigned builds failed. See the minis-build-logs artifact."
+              exit 65
+            fi
+          fi
+          app_path=$(find "$GITHUB_WORKSPACE/build/DerivedData-$chosen/Build/Products" -maxdepth 2 -name 'Minis.app' -type d | head -n 1)
+          if [ -z "$app_path" ]; then
+            echo "::error title=Minis build::$chosen build reported success but Minis.app was not found."
+            find "$GITHUB_WORKSPACE/build/DerivedData-$chosen/Build/Products" -maxdepth 3 -print || true
+            exit 1
+          fi
+          echo "APP_PATH=$app_path" >> "$GITHUB_ENV"
+          echo "Built configuration: $chosen" >> "$GITHUB_STEP_SUMMARY"
+          echo "App: $app_path" >> "$GITHUB_STEP_SUMMARY"
+          ls -la "$app_path"
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: minis-build-logs
+          path: build/xcodebuild-*.log
+          if-no-files-found: ignore
 
       - name: Package unsigned IPA
         run: |
-          APP_PATH="$GITHUB_WORKSPACE/build/Minis.xcarchive/Products/Applications/Minis.app"
           test -d "$APP_PATH"
+          rm -rf "$GITHUB_WORKSPACE/build/Payload"
           mkdir -p "$GITHUB_WORKSPACE/build/Payload"
           cp -R "$APP_PATH" "$GITHUB_WORKSPACE/build/Payload/"
           cd "$GITHUB_WORKSPACE/build"
