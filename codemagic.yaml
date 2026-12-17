@@ -1,0 +1,93 @@
+workflows:
+  build-minis-ipa:
+    name: Build Minis IPA
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+    environment:
+      xcode: 26.2
+    triggering:
+      events: []
+    scripts:
+      - name: Checkout submodules
+        script: git submodule update --init --recursive
+      - name: Show toolchain versions
+        script: |
+          xcodebuild -version
+          swift --version
+      - name: Install native build dependencies
+        script: brew install ninja llvm lld libarchive pkg-config meson go
+      - name: Install Metal Toolchain
+        script: xcodebuild -downloadComponent MetalToolchain || true
+      - name: Prepare provider customization config
+        script: |
+          cp src/ios/Configs/ProviderCustomization.xcconfig.example \
+             src/ios/Configs/ProviderCustomization.xcconfig
+      - name: Build LAME
+        script: ./deps/build_lame.sh
+      - name: Build FFmpeg frameworks
+        script: ./deps/build_ffmpeg.sh
+      - name: Build iSH libraries
+        script: ./deps/build_ish.sh
+      - name: Prepare Alpine rootfs
+        script: ./deps/prepare_alpine_rootfs.sh
+      - name: Build rclone framework
+        script: GOTOOLCHAIN=go1.25.5 ./deps/build_rclone_ios.sh
+      - name: Resolve Swift packages
+        script: xcodebuild -resolvePackageDependencies -project src/ios/Minis.xcodeproj -scheme Minis
+      - name: Build unsigned app (Release, then Debug fallback)
+        script: |
+          set +e
+          mkdir -p "$CM_BUILD_DIR/build"
+          build_config() {
+            config="$1"
+            log="$CM_BUILD_DIR/build/xcodebuild-$config.log"
+            echo "=== Building $config (unsigned, no archive) ==="
+            xcodebuild \
+              -project src/ios/Minis.xcodeproj \
+              -scheme Minis \
+              -configuration "$config" \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath "$CM_BUILD_DIR/build/DerivedData-$config" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_STYLE=Manual \
+              SWIFT_TREAT_WARNINGS_AS_ERRORS=NO \
+              GCC_TREAT_WARNINGS_AS_ERRORS=NO \
+              build 2>&1 | tee "$log"
+            return "${PIPESTATUS[0]}"
+          }
+          chosen=""
+          if build_config Release; then
+            chosen="Release"
+          else
+            grep -E 'error:|BUILD FAILED|The following build commands failed' "$CM_BUILD_DIR/build/xcodebuild-Release.log" | tail -n 30
+            echo "Release build failed; retrying with the upstream-documented Debug configuration."
+            if build_config Debug; then
+              chosen="Debug"
+            else
+              grep -E 'error:|BUILD FAILED|The following build commands failed' "$CM_BUILD_DIR/build/xcodebuild-Debug.log" | tail -n 30
+              echo "Both Release and Debug unsigned builds failed. See the build logs artifact."
+              exit 65
+            fi
+          fi
+          app_path=$(find "$CM_BUILD_DIR/build/DerivedData-$chosen/Build/Products" -maxdepth 2 -name 'Minis.app' -type d | head -n 1)
+          if [ -z "$app_path" ]; then
+            echo "$chosen build reported success but Minis.app was not found."
+            find "$CM_BUILD_DIR/build/DerivedData-$chosen/Build/Products" -maxdepth 3 -print || true
+            exit 1
+          fi
+          echo "APP_PATH=$app_path" >> "$CM_ENV"
+          echo "Built configuration: $chosen"
+          ls -la "$app_path"
+      - name: Package unsigned IPA
+        script: |
+          test -d "$APP_PATH"
+          rm -rf "$CM_BUILD_DIR/build/Payload"
+          mkdir -p "$CM_BUILD_DIR/build/Payload"
+          cp -R "$APP_PATH" "$CM_BUILD_DIR/build/Payload/"
+          cd "$CM_BUILD_DIR/build"
+          zip -qry Minis-unsigned.ipa Payload
+          ls -lh Minis-unsigned.ipa
+    artifacts:
+      - build/Minis-unsigned.ipa
+      - build/xcodebuild-*.log
